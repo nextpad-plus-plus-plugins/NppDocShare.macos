@@ -1,0 +1,4 @@
+build/
+build-rel/
+dist/stage/
+.DS_Store
