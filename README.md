@@ -19,11 +19,12 @@ a Mac and a Windows machine can share a document with each other.
 ## Panel (Plugins > NppDocShare > Peer2Peer Document Sharing)
 
 Address + port (remembered across sessions), Connect / Serve / Disconnect, a
-status line, the shared document's name, chat, and the peer's address. While
-the shared document's tab is in the background, incoming edits are parked and
-the panel shows how many are waiting; they apply the moment the tab becomes
-active again (local edits can only happen in the active tab, so ordering is
-safe — see below).
+status line, the shared document's name, chat, and the peer's address. On
+Nextpad++ 1.1.5 and later, incoming edits apply immediately even while the
+shared document's tab is in the background. On older hosts they are parked
+and the panel shows how many are waiting; they apply the moment the tab
+becomes active again (local edits can only happen in the active tab there,
+so ordering is safe — see below).
 
 ## Security — read this
 
@@ -73,17 +74,22 @@ of which SF Symbols version the dev machine has).
 
 ## Differences from the Windows build
 
-- No hidden Scintilla (this host has no NPPM_CREATESCINTILLAHANDLE and
-  plugins address only the current editor). Local edits are taken from the
+- No hidden Scintilla (this host has no NPPM_CREATESCINTILLAHANDLE). On
+  Nextpad++ 1.1.5+ the plugin addresses the share buffer directly by its
+  BufferID (probed at runtime): remote edits apply wherever the tab sits and
+  local edits — including host-made ones like Replace in Files — are
+  recognised by the notification's source buffer id. On older hosts plugins
+  address only the current editor: local edits are taken from the
   host-forwarded SCN_MODIFIED of the active tab; remote edits apply
   immediately while the shared tab is frontmost and are otherwise parked and
   drained on tab activation. Echo suppression is a re-entrancy guard rather
   than zeroing the Scintilla event mask, so the host (dirty flag, document
   map, other plugins) sees remote edits normally — the Windows build hid
   them, which is why it needed NPPM_MAKECURRENTBUFFERDIRTY.
-- The client tab keeps its "new N" title (no NPPM_SETUNTITLEDNAME on this
-  host); the served document's real name is shown in the panel instead.
-  Language type IS applied to the received document.
+- On Nextpad++ 1.1.5+ the client tab takes the served document's name
+  (NPPM_SETUNTITLEDNAME) and the peer's encoding/EOL are applied to the
+  buffer; on older hosts the tab keeps its "new N" title and the real name
+  is shown in the panel instead. Language type is applied on every host.
 - Indicators are allocated via NPPM_ALLOCATEINDICATOR (never fixed numbers)
   and styled per editor view.
 - The last address/port are remembered in `NppDocShare.ini` (port addition;

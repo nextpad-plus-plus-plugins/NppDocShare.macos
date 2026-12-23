@@ -23,14 +23,20 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 // (DocView), the wire protocol (Packet) and the queueing (PacketQueue) are
 // the upstream design; everything Scintilla/UI here differs deliberately:
 //
-//  * No hidden Scintilla. This host has no NPPM_CREATESCINTILLAHANDLE and
-//    plugins can only address the CURRENT editor, so:
-//      - Local edits are captured from the host-forwarded SCN_MODIFIED
-//        (only when the current buffer IS the shared buffer).
-//      - Remote document packets are applied immediately while the shared
-//        tab is frontmost, and otherwise parked in gPendingDoc, drained on
+//  * No hidden Scintilla. This host has no NPPM_CREATESCINTILLAHANDLE;
+//    the share document is addressed two ways, chosen by a runtime probe
+//    (bufferRoutingActive):
+//      - Host 1.1.5+ routes SCI messages sent with the share buffer's id
+//        as the handle, wherever that tab sits. Remote packets apply the
+//        moment they arrive (no parking, no drain-delayed acks) and local
+//        edits are recognised by SCN_MODIFIED's idFrom == share buffer -
+//        including edits the host makes to the backgrounded share tab
+//        (Replace in Files, macros), which must be shared too.
+//      - Older hosts can only address the CURRENT editor: local edits are
+//        captured only while the share buffer is frontmost, and remote
+//        document packets are otherwise parked in gPendingDoc, drained on
 //        NPPN_BUFFERACTIVATED. Local edits can only ever happen in the
-//        frontmost tab, so ordering stays consistent.
+//        frontmost tab there, so ordering stays consistent.
 //      - Echo suppression is a re-entrancy counter (gApplyDepth) instead of
 //        zeroing the Scintilla mod-event mask: the host and other plugins
 //        keep seeing the modifications (the Windows build hid them, which
@@ -78,6 +84,23 @@ static intptr_t execute(uint32_t msg, uintptr_t wParam = 0, intptr_t lParam = 0)
 	return nppData._sendMessage(nppData._scintillaMainHandle, msg, wParam, lParam);
 }
 
+// ── Host 1.1.5+ capability: SCI messages routed by BufferID ──────────────
+// The capability is probed on itself: SCI_GETCODEPAGE sent with the share
+// buffer's id as the handle answers SC_CP_UTF8 (65001 — never 0 on this
+// host) when the host routes buffer handles; older hosts return 0 for the
+// unknown handle. Probed once per process, at share attach while the share
+// tab is current, so the id is guaranteed live. (NPPM_GETNPPVERSION is
+// useless as a gate: the host answers a hardcoded 8.7 for Windows-plugin
+// compatibility.)
+static int gBufferRouting = -1;   // -1 unknown, 0 unsupported, 1 supported
+static bool bufferRoutingActive(void);   // after shareBufferIsCurrent()
+
+// Routes to the SHARE buffer's editor wherever it is (host 1.1.5+). On
+// older hosts this falls back to the current editor, where every call site
+// is guarded by shareBufferIsCurrent()/the parking queue, exactly as
+// before.
+static intptr_t executeShared(uint32_t msg, uintptr_t wParam = 0, intptr_t lParam = 0);
+
 typedef const void * NppBuffer;
 
 static NppBuffer currentBufferID() {
@@ -101,7 +124,12 @@ static bool waitingForConnection = false;
 static bool connected = false;
 static bool serving = false;
 static NppBuffer shareBufferID = NULL;	// EditorView pointer — compare only
-static std::string gSharedDocName;		// shown in the panel (host has no SETUNTITLEDNAME)
+static std::string gSharedDocName;		// shown in the panel; host 1.1.5+ also names the tab
+// FilePacket metadata, kept until the share buffer exists: on a client the
+// packet can race the asynchronous new-tab attach, so applySharedMetadata()
+// runs both when the packet lands and when the attach completes.
+static int gSharedLangType = -1, gSharedEncoding = -1, gSharedFormat = -1;
+static bool gSharedMetadataApplied = false;
 
 static int gIndicatorBase = -1;			// [base]=local, [base+1+slot]=remote
 static unsigned int gSessionGen = 0;	// invalidates in-flight connection threads
@@ -241,6 +269,24 @@ static bool shareBufferIsCurrent() {
 	return shareBufferID != NULL && currentBufferID() == shareBufferID;
 }
 
+static bool bufferRoutingActive(void) {
+	if (gBufferRouting < 0) {
+		// Resolve only while the share tab is current: the id is then
+		// certainly live, so 0 really means "host does not route".
+		if (!shareBufferIsCurrent())
+			return false;
+		gBufferRouting =
+			nppData._sendMessage((NppHandle)shareBufferID, SCI_GETCODEPAGE, 0, 0) != 0 ? 1 : 0;
+	}
+	return gBufferRouting == 1;
+}
+
+static intptr_t executeShared(uint32_t msg, uintptr_t wParam, intptr_t lParam) {
+	if (shareBufferID != NULL && bufferRoutingActive())
+		return nppData._sendMessage((NppHandle)shareBufferID, msg, wParam, lParam);
+	return execute(msg, wParam, lParam);
+}
+
 // ── Settings (INI: [Connection] Address / Port) ──────────────────────────
 
 static void readSettings() {
@@ -297,11 +343,11 @@ static int localIndicator() { return gIndicatorBase; }
 static int remoteIndicator(int /*slot*/) { return gIndicatorBase + 1; }	// single peer (upstream: base+1+slot)
 
 static void clearIndicators(int position, int length) {
-	execute(SCI_SETINDICATORCURRENT, localIndicator());
-	execute(SCI_INDICATORCLEARRANGE, position, length);
+	executeShared(SCI_SETINDICATORCURRENT, localIndicator());
+	executeShared(SCI_INDICATORCLEARRANGE, position, length);
 	for (size_t i = 0; i < vExternalInfo.size(); i++) {
-		execute(SCI_SETINDICATORCURRENT, remoteIndicator(vExternalInfo[i]->slotValue));
-		execute(SCI_INDICATORCLEARRANGE, position, length);
+		executeShared(SCI_SETINDICATORCURRENT, remoteIndicator(vExternalInfo[i]->slotValue));
+		executeShared(SCI_INDICATORCLEARRANGE, position, length);
 	}
 }
 
@@ -311,23 +357,23 @@ static void clearIndicators(int position, int length) {
 
 static void addText(const char * text, int position, int length, int indicator) {
 	gApplyDepth++;
-	execute(SCI_SETTARGETSTART, position);
-	execute(SCI_SETTARGETEND, position);
-	execute(SCI_REPLACETARGET, length, (intptr_t)text);
+	executeShared(SCI_SETTARGETSTART, position);
+	executeShared(SCI_SETTARGETEND, position);
+	executeShared(SCI_REPLACETARGET, length, (intptr_t)text);
 
 	clearIndicators(position, length);
 	if (indicator != -1) {
-		execute(SCI_SETINDICATORCURRENT, indicator);
-		execute(SCI_INDICATORFILLRANGE, position, length);
+		executeShared(SCI_SETINDICATORCURRENT, indicator);
+		executeShared(SCI_INDICATORFILLRANGE, position, length);
 	}
 	gApplyDepth--;
 }
 
 static void deleteText(int position, int length) {
 	gApplyDepth++;
-	execute(SCI_SETTARGETSTART, position);
-	execute(SCI_SETTARGETEND, position + length);
-	execute(SCI_REPLACETARGET, 0, (intptr_t)"");
+	executeShared(SCI_SETTARGETSTART, position);
+	executeShared(SCI_SETTARGETEND, position + length);
+	executeShared(SCI_REPLACETARGET, 0, (intptr_t)"");
 	gApplyDepth--;
 }
 
@@ -361,8 +407,8 @@ static void localInsertion(const char * text, int position, int length) {
 	// Split any remote indicator by clearing the inserted range, then mark it
 	// as a local (unconfirmed) edit.
 	clearIndicators(position, length);
-	execute(SCI_SETINDICATORCURRENT, localIndicator());
-	execute(SCI_INDICATORFILLRANGE, position, length);
+	executeShared(SCI_SETINDICATORCURRENT, localIndicator());
+	executeShared(SCI_INDICATORFILLRANGE, position, length);
 
 	Packet * pkt = buildInsertPacket(text, length, position);
 	sendPacket(pkt);
@@ -391,6 +437,24 @@ static void localDeletion(int position, int length) {
 	}
 }
 
+// Applies the FilePacket's metadata to the share buffer: language on every
+// host, plus - host 1.1.5+ (beads nppmac-xqf.7/.19) - the tab name and the
+// peer's encoding/EOL (the buffer is still unedited: the download follows
+// the FilePacket). A 0 reply = older host, or a refusal such as a
+// duplicate/overlong name; the panel keeps showing the name either way.
+// Safe to call twice (packet arrival + attach completion): gSharedMetadataApplied
+// gates it, because the client's new-tab attach can race the packet.
+static void applySharedMetadata() {
+	if (gSharedMetadataApplied || shareBufferID == NULL || gSharedLangType < 0)
+		return;
+	gSharedMetadataApplied = true;
+	npp(NPPM_SETBUFFERLANGTYPE, (uintptr_t)shareBufferID, gSharedLangType);
+	if (!gSharedDocName.empty())
+		npp(NPPM_SETUNTITLEDNAME, (uintptr_t)shareBufferID, (intptr_t)gSharedDocName.c_str());
+	npp(NPPM_SETBUFFERENCODING, (uintptr_t)shareBufferID, gSharedEncoding);
+	npp(NPPM_SETBUFFERFORMAT, (uintptr_t)shareBufferID, gSharedFormat);
+}
+
 static void sendDownloadData(size_t clientIndex) {
 	FilePacket * pfile = new FilePacket();
 	TextPacket * pdld = new TextPacket(PacketDownload);
@@ -398,9 +462,10 @@ static void sendDownloadData(size_t clientIndex) {
 
 	// File name → UTF-16 (the Windows wire format). Untitled documents have
 	// no path on this host; fall back to a generic name.
-	char fileName[1024] = "";
-	npp(NPPM_GETFILENAME, sizeof(fileName), (intptr_t)fileName);
-	NSString * name = [NSString stringWithUTF8String:fileName];
+	// gSharedDocName was captured from the share tab when the share was
+	// attached; NPPM_GETFILENAME here would read whatever tab happens to be
+	// current when a client connects.
+	NSString * name = [NSString stringWithUTF8String:gSharedDocName.c_str()];
 	if (name.length == 0)
 		name = @"Untitled";
 	std::vector<char16_t> name16(name.length);
@@ -408,15 +473,21 @@ static void sendDownloadData(size_t clientIndex) {
 	pfile->setName(name16.data(), (int)name16.size());
 
 	int langtype = (int)npp(NPPM_GETBUFFERLANGTYPE, (uintptr_t)shareBufferID, 0);
-	// Encoding/format getters are not handled by this host; Scintilla here is
-	// always UTF-8 and the values are advisory for the peer anyway.
+	// Host 1.1.5+ answers the real buffer encoding/format (Windows enums on
+	// the wire). Older hosts leave the getters at 0, which is ambiguous
+	// (0 = ANSI / CRLF), so the advisory defaults are kept there - gated on
+	// the same 1.1.5 capability probe as buffer routing.
 	int encoding = 4;	// uniCookie (UTF-8 w/o BOM) in the Windows enum
 	int format = 2;		// osx/unix LF
+	if (bufferRoutingActive()) {
+		encoding = (int)npp(NPPM_GETBUFFERENCODING, (uintptr_t)shareBufferID, 0);
+		format = (int)npp(NPPM_GETBUFFERFORMAT, (uintptr_t)shareBufferID, 0);
+	}
 	pfile->setInfo(langtype, encoding, format);
 
-	int textLength = (int)execute(SCI_GETTEXTLENGTH);
+	int textLength = (int)executeShared(SCI_GETTEXTLENGTH);
 	char * textData = new char[textLength + 1];
-	execute(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
+	executeShared(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
 	pdld->setText(textData, textLength);
 	delete[] textData;
 
@@ -457,9 +528,9 @@ static void sendChatMessage(const char16_t * text, int len) {
 static void sendHashPacket(bool request) {
 	HashPacket * hpkt = new HashPacket();
 	if (!request) {
-		int textLength = (int)execute(SCI_GETTEXTLENGTH);
+		int textLength = (int)executeShared(SCI_GETTEXTLENGTH);
 		unsigned char * textData = new unsigned char[textLength + 1];
-		execute(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
+		executeShared(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
 		hpkt->generateDigest(textData, textLength);
 		delete[] textData;
 	}
@@ -487,7 +558,7 @@ static bool isDocSequencePacket(Packet * p) {
 }
 
 static void drainPendingDocPackets() {
-	if (!shareBufferIsCurrent())
+	if (!(shareBufferIsCurrent() || (shareBufferID != NULL && bufferRoutingActive())))
 		return;
 	while (!gPendingDoc.empty()) {
 		PendingDocPacket pending = gPendingDoc.front();
@@ -504,7 +575,13 @@ static void handleQueue(PacketQueue * source) {
 		Packet * p = source->getPacket();
 		if (!p)
 			break;
-		if (isDocSequencePacket(p) && (!shareBufferIsCurrent() || !gPendingDoc.empty())) {
+		// Host 1.1.5+ routes SCI messages by BufferID (bufferRoutingActive),
+		// so doc packets apply immediately wherever the shared tab sits and
+		// acks are never drain-delayed; the parking queue remains the path
+		// for older hosts (and until the share buffer exists).
+		const bool canApplyNow = shareBufferIsCurrent() ||
+			(shareBufferID != NULL && bufferRoutingActive());
+		if (isDocSequencePacket(p) && (!canApplyNow || !gPendingDoc.empty())) {
 			gPendingDoc.push_back({ sock, p });	// keeps the queue's reference
 			continue;
 		}
@@ -554,13 +631,14 @@ static void performPacket(Socket * sock, Packet * packet) {
 		case PacketFile: {
 			FilePacket * filePacket = (FilePacket *)packet;
 
-			// This host has no NPPM_SETUNTITLEDNAME / SETBUFFERENCODING /
-			// SETBUFFERFORMAT (beads nppmac-xqf.19); the shared name is shown
-			// in the panel instead and the language is applied by buffer id.
 			NSString * name = [[NSString alloc] initWithCharacters:(const unichar *)filePacket->getName()
 															length:(NSUInteger)filePacket->getLength()];
 			gSharedDocName = name ? name.UTF8String : "";
-			npp(NPPM_SETBUFFERLANGTYPE, (uintptr_t)shareBufferID, filePacket->getLangType());
+			gSharedLangType = filePacket->getLangType();
+			gSharedEncoding = filePacket->getEncoding();
+			gSharedFormat = filePacket->getFormat();
+			gSharedMetadataApplied = false;
+			applySharedMetadata();
 
 			pInfo->acceptedPackets = PacketDownload;
 			updatePanelState();
@@ -591,9 +669,9 @@ static void performPacket(Socket * sock, Packet * packet) {
 				sendHashPacket(false);
 			} else {
 				HashPacket check;
-				int textLength = (int)execute(SCI_GETTEXTLENGTH);
+				int textLength = (int)executeShared(SCI_GETTEXTLENGTH);
 				unsigned char * textData = new unsigned char[textLength + 1];
-				execute(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
+				executeShared(SCI_GETTEXT, textLength + 1, (intptr_t)textData);
 				check.generateDigest(textData, textLength);
 				delete[] textData;
 
@@ -687,6 +765,7 @@ static void attachShareBufferAsClient(int attempt) {
 	if (now != bufferBeforeNew && now != NULL) {
 		shareBufferID = now;
 		styleIndicatorsOnCurrentEditor();
+		applySharedMetadata();		// FilePacket may have beaten the attach
 		drainPendingDocPackets();	// download may already be parked
 		return;
 	}
@@ -745,7 +824,7 @@ static void onConnect(Socket * sock) {
 	if (serving) {
 		sendTokenData(index);
 		sendDownloadData(index);
-		int docSize = (int)execute(SCI_GETTEXTLENGTH);
+		int docSize = (int)executeShared(SCI_GETTEXTLENGTH);
 		pei->view->setInitialData(docSize);
 	}
 
@@ -1270,8 +1349,16 @@ NPP_EXPORT void beNotified(SCNotification * notifyCode) {
 	if (code == SCN_MODIFIED) {
 		if (!connected || gApplyDepth > 0)
 			return;
-		if (!shareBufferIsCurrent())
+		if (bufferRoutingActive()) {
+			// Host 1.1.5+ stamps SCN_MODIFIED with the source buffer id.
+			// With background routing adopted, host features that edit
+			// background buffers (Replace in Files, macros) reach the share
+			// buffer too - those edits MUST be shared or the peers diverge.
+			if ((NppBuffer)(void *)notifyCode->nmhdr.idFrom != shareBufferID)
+				return;
+		} else if (!shareBufferIsCurrent()) {
 			return;
+		}
 		const int mod = notifyCode->modificationType;
 		if (mod & SC_MOD_INSERTTEXT) {
 			localInsertion(notifyCode->text, (int)notifyCode->position, (int)notifyCode->length);
